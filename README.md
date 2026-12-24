@@ -1,5 +1,3 @@
-# Tracer
-
 ![Tracer Platform — offline media delivery and club Player architecture](docs/header.png)
 
 *The banner is a concept illustration. Dashboard values and production features
