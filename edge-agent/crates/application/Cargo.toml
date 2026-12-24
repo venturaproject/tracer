@@ -1,0 +1,12 @@
+[package]
+name = "tracer-edge-application"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-trait = "0.1"
+tracer-edge-domain = { path = "../domain" }
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

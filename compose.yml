@@ -1,0 +1,197 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-tracer}
+      POSTGRES_USER: ${POSTGRES_USER:-tracer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-this-local-password}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tracer} -d ${POSTGRES_DB:-tracer}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rustfs:
+    image: rustfs/rustfs:latest
+    command: ["/data"]
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-local-tracer}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-change-this-rustfs-secret}
+    volumes:
+      - object-data:/data
+    ports:
+      - "127.0.0.1:${RUSTFS_API_PORT:-19000}:9000"
+      - "127.0.0.1:${RUSTFS_CONSOLE_PORT:-19001}:9001"
+
+  seed-content:
+    image: public.ecr.aws/aws-cli/aws-cli:latest
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until aws --endpoint-url http://rustfs:9000 s3api head-bucket --bucket "$$CONTENT_BUCKET" >/dev/null 2>&1; do
+          if aws --endpoint-url http://rustfs:9000 s3api create-bucket --bucket "$$CONTENT_BUCKET"; then
+            break
+          fi
+          echo "Waiting for RustFS..."
+          sleep 2
+        done
+        aws --endpoint-url http://rustfs:9000 s3 cp /seed/demo-player.mp4 "s3://$$CONTENT_BUCKET/demo-player/demo-player-v1.mp4" --content-type video/mp4
+        aws --endpoint-url http://rustfs:9000 s3api head-object --bucket "$$CONTENT_BUCKET" --key demo-player/demo-player-v1.mp4
+    environment:
+      AWS_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:-local-tracer}
+      AWS_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:-change-this-rustfs-secret}
+      AWS_DEFAULT_REGION: ${TRACER_S3_REGION:-us-east-1}
+      AWS_EC2_METADATA_DISABLED: "true"
+      CONTENT_BUCKET: tracer-content
+    volumes:
+      - ./fixtures/demo-player.mp4:/seed/demo-player.mp4:ro
+    depends_on:
+      - rustfs
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: infrastructure/backend/Dockerfile
+    environment:
+      TRACER_API_BIND: 0.0.0.0:8000
+      DATABASE_URL: postgres://${POSTGRES_USER:-tracer}:${POSTGRES_PASSWORD:-change-this-local-password}@postgres:5432/${POSTGRES_DB:-tracer}
+      TRACER_S3_ENDPOINT: http://rustfs:9000
+      TRACER_S3_REGION: ${TRACER_S3_REGION:-us-east-1}
+      TRACER_S3_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-local-tracer}
+      TRACER_S3_SECRET_KEY: ${RUSTFS_SECRET_KEY:-change-this-rustfs-secret}
+      TRACER_S3_BUCKET: tracer-content
+      SENTRY_DSN: ${TRACER_SENTRY_DSN:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.1}
+      RUST_LOG: tracer=info,tower_http=info
+    depends_on:
+      postgres:
+        condition: service_healthy
+      seed-content:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${TRACER_HTTP_PORT:-8192}:8000"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://127.0.0.1:8000/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  player:
+    build:
+      context: .
+      dockerfile: infrastructure/player/Dockerfile
+    environment:
+      TRACER_PLAYER_BIND: 0.0.0.0
+      TRACER_PLAYER_PORT: 8170
+      TRACER_PLAYER_CACHE: /var/lib/tracer-player/cache
+      TRACER_CENTRAL_URL: http://api:8000
+    volumes:
+      - player-cache:/var/lib/tracer-player/cache
+    ports:
+      - "127.0.0.1:${TRACER_PLAYER_HTTP_PORT:-8170}:8170"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8170/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    profiles: ["player-sim"]
+
+  edge-agent:
+    build:
+      context: .
+      dockerfile: infrastructure/edge-agent/Dockerfile
+    environment:
+      TRACER_AGENT_BIND: 0.0.0.0:8180
+      TRACER_AGENT_DB: /var/lib/tracer-agent/edge-agent.sqlite
+      RUST_LOG: tracer_edge_server=info
+    volumes:
+      - edge-agent-data:/var/lib/tracer-agent
+    ports:
+      - "127.0.0.1:8180:8180"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://127.0.0.1:8180/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    profiles: ["edge-sim"]
+
+  rustrak:
+    image: rustrak/rustrak-server:latest
+    environment:
+      SESSION_SECRET_KEY: ${RUSTRAK_SESSION_SECRET_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      CREATE_SUPERUSER: ${RUSTRAK_SUPERUSER:-admin@localhost:change-this-admin-password}
+      PUBLIC_URL: http://127.0.0.1:${RUSTRAK_HTTP_PORT:-8080}
+      RUSTRAK_METRICS: "on"
+      RUSTRAK_TELEMETRY: "off"
+    volumes:
+      - rustrak-data:/data
+    ports:
+      - "127.0.0.1:${RUSTRAK_HTTP_PORT:-8080}:8080"
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./infrastructure/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      - api
+      - rustrak
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-this-grafana-password}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infrastructure/observability/grafana-datasource.yml:/etc/grafana/provisioning/datasources/tracer.yml:ro
+      - ./infrastructure/observability/grafana-dashboards.yml:/etc/grafana/provisioning/dashboards/tracer.yml:ro
+      - ./infrastructure/observability/tracer-overview.json:/var/lib/grafana/dashboards/tracer/overview.json:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.52.1
+    privileged: true
+    devices:
+      - /dev/kmsg:/dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    ports:
+      - "127.0.0.1:8085:8080"
+    profiles: ["monitoring"]
+
+volumes:
+  postgres-data:
+  object-data:
+  rustrak-data:
+  prometheus-data:
+  grafana-data:
+  edge-agent-data:
+  player-cache:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.244.0.0/24

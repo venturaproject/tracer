@@ -1,0 +1,12 @@
+.env
+target/
+**/target/
+backend/target/
+backups/
+data/
+node_modules/
+.DS_Store
+npm-debug.log*
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

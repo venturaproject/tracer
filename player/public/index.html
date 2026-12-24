@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tracer Player · local integration</title>
+  <style>
+    :root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #101318; color: #f4f5f7; }
+    body { max-width: 760px; margin: 3rem auto; padding: 0 1.25rem; }
+    h1 { margin-bottom: .35rem; } p { color: #b7bfca; }
+    video { width: 100%; margin-top: 1.25rem; background: #000; border-radius: 12px; }
+    button { border: 0; border-radius: 8px; padding: .8rem 1rem; margin: .35rem .35rem .35rem 0; font-weight: 650; cursor: pointer; }
+    button.primary { background: #7cf0bd; color: #0c251a; }
+    button.secondary { background: #29313b; color: white; }
+    button:disabled { opacity: .5; cursor: wait; }
+    #status { border-left: 3px solid #7cf0bd; padding: .55rem .8rem; }
+    progress { width: 100%; height: 1rem; accent-color: #7cf0bd; }
+    code { color: #7cf0bd; }
+  </style>
+</head>
+<body>
+  <h1>Tracer Player · local integration</h1>
+  <p>This Node.js Player prototype stores verified content on disk and resumes interrupted downloads from the last saved byte.</p>
+  <div>
+    <button class="primary" id="download">Download / resume</button>
+    <button class="secondary" id="interrupt">Interrupt download</button>
+    <button class="secondary" id="offline">Simulate WAN unavailable</button>
+  </div>
+  <p id="status" role="status">Loading manifest…</p>
+  <progress id="progress" max="1" value="0"></progress>
+  <video id="video" controls playsinline></video>
+  <p id="details"></p>
+  <script>
+    const contentId = "demo-player";
+    const status = document.querySelector("#status");
+    const details = document.querySelector("#details");
+    const progress = document.querySelector("#progress");
+    const video = document.querySelector("#video");
+    const downloadButton = document.querySelector("#download");
+    let offline = false;
+    let manifest;
+
+    const formatBytes = value => `${(value / 1024).toFixed(1)} KiB`;
+
+    async function refresh() {
+      const response = await fetch(`/api/status/${contentId}`);
+      const current = await response.json();
+      if (current.total_bytes) {
+        progress.max = current.total_bytes;
+        progress.value = current.cached ? current.cached_bytes : current.partial_bytes;
+      }
+      downloadButton.disabled = current.phase === "downloading" || offline;
+      if (current.phase === "downloading") {
+        status.textContent = `Downloading ${formatBytes(current.partial_bytes || 0)} of ${formatBytes(current.total_bytes || 0)}…`;
+      } else if (current.phase === "cached") {
+        status.textContent = "Verified content is cached on the Player disk.";
+      } else if (current.phase === "partial" || current.phase === "interrupted") {
+        status.textContent = `${formatBytes(current.partial_bytes)} saved. Download can resume from this point.`;
+      } else if (current.phase === "error") {
+        status.textContent = current.error || "Download failed.";
+      } else if (offline) {
+        status.textContent = "WAN unavailable. Local cached content remains playable.";
+      } else {
+        status.textContent = "Ready to download content.";
+      }
+    }
+
+    async function loadManifest() {
+      const response = await fetch(`/api/manifest/${contentId}`);
+      if (!response.ok) throw new Error(`Manifest request failed (${response.status})`);
+      manifest = await response.json();
+      details.textContent = `${manifest.title} · version ${manifest.version} · ${manifest.size_bytes} bytes · SHA-256 ${manifest.sha256}`;
+      video.src = `/media/${contentId}`;
+      await refresh();
+    }
+
+    downloadButton.addEventListener("click", async () => {
+      const response = await fetch(`/api/download/${contentId}`, { method: "POST" });
+      if (!response.ok) {
+        const body = await response.json();
+        status.textContent = body.error;
+        return;
+      }
+      await refresh();
+    });
+
+    document.querySelector("#interrupt").addEventListener("click", async () => {
+      const response = await fetch(`/api/download/${contentId}/interrupt`, { method: "POST" });
+      if (!response.ok) status.textContent = "There is no active download to interrupt.";
+    });
+
+    document.querySelector("#offline").addEventListener("click", async event => {
+      offline = !offline;
+      event.target.textContent = offline ? "Restore WAN" : "Simulate WAN unavailable";
+      await fetch("/api/offline", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ offline }),
+      });
+      await refresh();
+    });
+
+    setInterval(() => refresh().catch(error => { status.textContent = error.message; }), 500);
+    loadManifest().catch(error => { status.textContent = error.message; });
+  </script>
+</body>
+</html>

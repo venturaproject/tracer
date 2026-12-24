@@ -1,0 +1,14 @@
+[package]
+name = "tracer-edge-infrastructure"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-trait = "0.1"
+tracer-edge-application = { path = "../application" }
+tracer-edge-domain = { path = "../domain" }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite"] }
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
